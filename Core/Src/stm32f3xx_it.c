@@ -295,6 +295,17 @@ void DMA2_Channel5_IRQHandler(void)
   /* USER CODE END DMA2_Channel5_IRQn 1 */
 }
 
+void CAN_SCE_IRQHandler(void)
+{
+  /* USER CODE BEGIN CAN_SCE_IRQn 0 */
+  /* SCEで許可した要因はBus-Offのみ。自動復帰後にも残るERRIを確認する。 */
+  if ((CAN->MSR & CAN_MSR_ERRI) || (CAN->ESR & CAN_ESR_BOFF)) {
+    CAN->MSR = CAN_MSR_ERRI;
+    power_can_bus_off();
+  }
+  /* USER CODE END CAN_SCE_IRQn 0 */
+}
+
 /* USER CODE BEGIN 1 */
 
 /* USER CODE END 1 */

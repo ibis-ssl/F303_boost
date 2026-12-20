@@ -30,6 +30,7 @@ extern "C" {
 
 /* USER CODE BEGIN Includes */
 #include <stdint.h>
+#include <stdbool.h>
 
 /* USER CODE END Includes */
 
@@ -83,6 +84,9 @@ void MX_CAN_Init(void);
 /* USER CODE BEGIN Prototypes */
 
 void CAN_Filter_Init(void);
+void can_abort_bus_off(void);
+bool can_suspended(void);
+bool can_resume_locked(void);
 
 void sendCanTemp(uint8_t temp_fet, uint8_t temp_coil_1, uint8_t temp_coil_2);
 void sendCanMouse(int16_t delta_x, int16_t delta_y, uint16_t quality);

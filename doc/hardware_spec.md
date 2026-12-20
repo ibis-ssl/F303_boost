@@ -37,7 +37,7 @@ ADC1、ADC3、ADC4のInjected conversionを使用し、次を計測します。
 
 ## 通信
 
-- CAN: PA11（RX）／PA12（TX）、1 Mbit/s、normal mode
+- CAN: PA11（RX）／PA12（TX）、1 Mbit/s、normal mode、Bus-Off自動復帰有効。CAN SCE割り込みの優先度は0、送信・受信FIFO0割り込みの優先度は1
 - UART1: PA9（TX）／PA10（RX）、2,000,000 baud
 - SPI1: ADNS3080接続
 

@@ -165,6 +165,55 @@ static void power_update_safe_stop(void)
   __DMB();
 }
 
+static volatile bool wait_power_on;
+
+void power_can_bus_off(void)
+{
+  can_abort_bus_off();
+  wait_power_on = true;
+  power_update_safe_stop();
+}
+
+/* 割り込まれた制御やRX処理が再開して書き戻した要求も、復帰前に消す。 */
+static void service_can_recovery(void)
+{
+  if (!can_suspended()) return;
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  power_update_safe_stop();
+  wait_power_on = true;
+  (void)can_resume_locked();
+  __set_PRIMASK(mask);
+}
+
+/* 出力を上げる判定とレジスタ書込みの間に停止割り込みを挟まない。 */
+static void guarded_power_enable(void)
+{
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  if (!wait_power_on) powerOutputEnable();
+  __set_PRIMASK(mask);
+}
+
+static void guarded_pwm(TIM_HandleTypeDef *timer, uint32_t channel, uint32_t compare)
+{
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  if (!wait_power_on) __HAL_TIM_SET_COMPARE(timer, channel, compare);
+  __set_PRIMASK(mask);
+}
+
+static void receive_power_on(uint32_t dlc)
+{
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  if (!can_suspended() && (!wait_power_on || (dlc == 8U && stat.error == POWER_NONE))) {
+    power_cmd.sw_enable_cnt = 200;
+    wait_power_on = false;
+  }
+  __set_PRIMASK(mask);
+}
+
 static void enter_firmware_update(void)
 {
   FLASH_EraseInitTypeDef erase = {0};
@@ -196,6 +245,7 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef * hcan)
     Error_Handler();
   }
 
+  if (can_suspended()) return;
   if (ota_entry_matches(&can_rx_header, rx.data)) {
     enter_firmware_update();
   }
@@ -219,8 +269,9 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef * hcan)
     case 0x10:
       switch (rx.data[0]) {
         case POWER_OUT:
-          if (rx.power_en.enable) {
-            power_cmd.sw_enable_cnt = 200;
+          if (can_rx_header.DLC < 2U) break;
+          if (rx.power_en.enable == 1U) {
+            receive_power_on(can_rx_header.DLC);
           } else {
             power_update_safe_stop();
           }
@@ -246,6 +297,7 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef * hcan)
 
       break;
     case 0x110:  // power control
+      if (wait_power_on) break;
       switch (rx.power.idx) {
         case 0:  // set boost voltage
           setTargetVoltage(rx.power.value);
@@ -461,8 +513,8 @@ void protecter(void)
     if (stat.error == POWER_UNDER_VOLTAGE) {
       // discharge!!
       p("POWER_DISCHARGE!!!\n");
-      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, TIM_KICK_PERI / 20);
-      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, TIM_KICK_PERI / 20);
+      guarded_pwm(&htim3, TIM_CHANNEL_1, TIM_KICK_PERI / 20);
+      guarded_pwm(&htim3, TIM_CHANNEL_2, TIM_KICK_PERI / 20);
       HAL_Delay(1000);
     } else {
       stat.kick_cnt = 0;
@@ -495,7 +547,7 @@ void boostControl(void)
       htim2.Instance->CNT = 0;
       __HAL_TIM_SET_AUTORELOAD(&htim2, temp_pwm_autoreload);
     }
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, PWM_CNT);
+    guarded_pwm(&htim2, TIM_CHANNEL_4, PWM_CNT);
     pre_pwm_autoreload = temp_pwm_autoreload;
 
     setChargingLedHigh();
@@ -520,10 +572,10 @@ void kickControl(void)
   if (stat.kick_cnt > 0) {
     // kick!!!
     if (power_cmd.kick_chip_selected) {
-      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, power_cmd.kick_power);  // chip
+      guarded_pwm(&htim3, TIM_CHANNEL_2, power_cmd.kick_power);  // chip
       __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
     } else {
-      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, power_cmd.kick_power);  // straight
+      guarded_pwm(&htim3, TIM_CHANNEL_1, power_cmd.kick_power);  // straight
       __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0);
     }
     stat.kick_cnt--;
@@ -554,9 +606,14 @@ void userInterface(void)
   static bool pre_sw_pushed[2], user_control_chip_select = false;
   static uint32_t print_idx = 0;
 
+  // 通信復帰時に押し続けていたスイッチでは起動しない。
+  if (wait_power_on) {
+    pre_sw_pushed[0] = isPushedUserSw1();
+    pre_sw_pushed[1] = isPushedUserSw2();
+  }
   // User SW control
   if (isPushedUserSw1()) {
-    if (!pre_sw_pushed[0] && power_cmd.sw_enable_cnt == 0) {
+    if (!wait_power_on && !pre_sw_pushed[0] && power_cmd.sw_enable_cnt == 0) {
       pre_sw_pushed[0] = true;
       p("[USR] kick start!! : chip %d\n", user_control_chip_select);
       startKick(100);
@@ -568,7 +625,7 @@ void userInterface(void)
     pre_sw_pushed[0] = false;
   }
   if (isPushedUserSw2()) {
-    if (!pre_sw_pushed[1]) {
+    if (!wait_power_on && !pre_sw_pushed[1]) {
       pre_sw_pushed[1] = true;
       p("[USR] boost start!!\n");
       startCharge();
@@ -654,12 +711,22 @@ void canDataSender()
   }
 }
 
+/* 起動検査の途中で出力が遮断された場合は合格扱いにせず、再検査にはリセットを要する。 */
+static void check_startup_can(void)
+{
+  while (wait_power_on) {
+    setErrorLedHigh();
+    service_can_recovery();
+  }
+}
+
 void connectionTest(void)
 {
   // 接続テスト中にリセットコマンド来たらリセットするため
   stat.error = POWER_PRE_TEST;
 
   while (1) {
+    check_startup_can();
     updateADCs();
     HAL_Delay(100);
     p("Pre-test : BattV %3.1f, GD+ %+4.1f GD- %+4.1f,BoostV %5.1f, BattCS %+5.1f fet %3.1f coil1 %3.1f coil2 %3.1f\n", sensor.batt_v, sensor.gd_16p, sensor.gd_16m, sensor.boost_v, sensor.batt_cs,
@@ -671,7 +738,7 @@ void connectionTest(void)
       break;
     }
   }
-  powerOutputEnable();
+  guarded_power_enable();
 
   setChargingLedLow();
   setCanEnCmdLedHigh();
@@ -682,6 +749,7 @@ void connectionTest(void)
   int timeout_cnt = 0;
   while (1) {
     timeout_cnt++;
+    check_startup_can();
     updateADCs();
     if (
       sensor.batt_v > 20 && sensor.gd_16p > 11 && sensor.gd_16m < -8 && sensor.batt_cs < 0.5 && sensor.temp_fet < FET_TEST_TEMP && sensor.temp_coil_1 < COIL_OVER_HEAT_TEMP &&
@@ -697,7 +765,7 @@ void connectionTest(void)
       p("BattV %3.1f, GD+ %+4.1f GD- %+4.1f,BoostV %5.1f, BattCS %+5.1f fet %3.1f coil1 %3.1f coil2 %3.1f\n", sensor.batt_v, sensor.gd_16p, sensor.gd_16m, sensor.boost_v, sensor.batt_cs,
         sensor.temp_fet, sensor.temp_coil_1, sensor.temp_coil_2);
       setErrorLedHigh();
-      while (1);
+      while (1) check_startup_can();
     }
   }
 
@@ -708,11 +776,12 @@ void connectionTest(void)
   setErrorLedLow();
 
   timeout_cnt = 0;
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, TIM_KICK_PERI / 10);
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, TIM_KICK_PERI / 10);
+  guarded_pwm(&htim3, TIM_CHANNEL_1, TIM_KICK_PERI / 10);
+  guarded_pwm(&htim3, TIM_CHANNEL_2, TIM_KICK_PERI / 10);
 
   while (1) {
     timeout_cnt++;
+    check_startup_can();
     updateADCs();
     HAL_Delay(1);
     if (
@@ -729,7 +798,7 @@ void connectionTest(void)
       p("BattV %3.1f, GD+ %+4.1f GD- %+4.1f,BoostV %5.1f, BattCS %+5.1f fet %3.1f coil1 %3.1f coil2 %3.1f\n", sensor.batt_v, sensor.gd_16p, sensor.gd_16m, sensor.boost_v, sensor.batt_cs,
         sensor.temp_fet, sensor.temp_coil_1, sensor.temp_coil_2);
       setErrorLedHigh();
-      while (1);
+      while (1) check_startup_can();
     }
   }
 
@@ -744,10 +813,11 @@ void connectionTest(void)
 
   timeout_cnt = 0;
   __HAL_TIM_SET_AUTORELOAD(&htim2, 72000);
-  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 100);
+  guarded_pwm(&htim2, TIM_CHANNEL_4, 100);
 
   while (1) {
     timeout_cnt++;
+    check_startup_can();
     updateADCs();
     if (sensor.boost_v > 30 || sensor.batt_cs > 1.0) {
       powerOutputDisable();
@@ -756,7 +826,7 @@ void connectionTest(void)
       p("BattV %3.1f, GD+ %+4.1f GD- %+4.1f,BoostV %5.1f, BattCS %+5.1f fet %3.1f coil1 %3.1f coil2 %3.1f\n", sensor.batt_v, sensor.gd_16p, sensor.gd_16m, sensor.boost_v, sensor.batt_cs,
         sensor.temp_fet, sensor.temp_coil_1, sensor.temp_coil_2);
       setErrorLedHigh();
-      while (1);
+      while (1) check_startup_can();
     }
     if (timeout_cnt > 100) {
       p("Capacitor-test OK!! cnt %3d : ", timeout_cnt);
@@ -768,6 +838,7 @@ void connectionTest(void)
   }
   __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 0);
 
+  check_startup_can();
   stat.error = POWER_NONE;
 }
 
@@ -859,7 +930,7 @@ int main(void)
 
   // can init
   CAN_Filter_Init();
-  HAL_CAN_Start(&hcan);
+  if (HAL_CAN_Start(&hcan) != HAL_OK) Error_Handler();
 
   setbuf(stdout, NULL);
 
@@ -930,6 +1001,7 @@ int main(void)
     /* USER CODE BEGIN 3 */
 
     HAL_IWDG_Refresh(&hiwdg);
+    service_can_recovery();
 
     mouse_read_cnt++;
     if (mouse_read_cnt > 10) {
@@ -961,7 +1033,7 @@ int main(void)
     }
 
     // stop control
-    if (stat.error || !stat.power_enabled) {
+    if (wait_power_on || stat.error || !stat.power_enabled) {
       __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
       __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0);
       __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 0);
@@ -976,7 +1048,7 @@ int main(void)
       mouseLedEnable();
       setOutSwLedHigh();
       setErrorLedLow();
-      powerOutputEnable();
+      guarded_power_enable();
     }
 
     kickControl();

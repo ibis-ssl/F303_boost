@@ -53,6 +53,7 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
+void power_can_bus_off(void);
 
 /* USER CODE END EFP */
 

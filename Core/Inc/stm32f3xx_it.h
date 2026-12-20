@@ -59,6 +59,7 @@ void DMA1_Channel1_IRQHandler(void);
 void DMA1_Channel4_IRQHandler(void);
 void USB_HP_CAN_TX_IRQHandler(void);
 void USB_LP_CAN_RX0_IRQHandler(void);
+void CAN_SCE_IRQHandler(void);
 void USART1_IRQHandler(void);
 void DMA2_Channel2_IRQHandler(void);
 void DMA2_Channel5_IRQHandler(void);

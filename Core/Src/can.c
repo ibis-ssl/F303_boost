@@ -45,7 +45,7 @@ void MX_CAN_Init(void)
   hcan.Init.TimeSeg1 = CAN_BS1_9TQ;
   hcan.Init.TimeSeg2 = CAN_BS2_8TQ;
   hcan.Init.TimeTriggeredMode = DISABLE;
-  hcan.Init.AutoBusOff = DISABLE;
+  hcan.Init.AutoBusOff = ENABLE;
   hcan.Init.AutoWakeUp = DISABLE;
   hcan.Init.AutoRetransmission = ENABLE;
   hcan.Init.ReceiveFifoLocked = DISABLE;
@@ -85,6 +85,8 @@ void HAL_CAN_MspInit(CAN_HandleTypeDef * canHandle)
     HAL_NVIC_EnableIRQ(USB_HP_CAN_TX_IRQn);
     HAL_NVIC_SetPriority(USB_LP_CAN_RX0_IRQn, 1, 0);
     HAL_NVIC_EnableIRQ(USB_LP_CAN_RX0_IRQn);
+    HAL_NVIC_SetPriority(CAN_SCE_IRQn, 0, 0);
+    HAL_NVIC_EnableIRQ(CAN_SCE_IRQn);
     /* USER CODE BEGIN CAN_MspInit 1 */
 
     /* USER CODE END CAN_MspInit 1 */
@@ -109,6 +111,7 @@ void HAL_CAN_MspDeInit(CAN_HandleTypeDef * canHandle)
     /* CAN interrupt Deinit */
     HAL_NVIC_DisableIRQ(USB_HP_CAN_TX_IRQn);
     HAL_NVIC_DisableIRQ(USB_LP_CAN_RX0_IRQn);
+    HAL_NVIC_DisableIRQ(CAN_SCE_IRQn);
     /* USER CODE BEGIN CAN_MspDeInit 1 */
 
     /* USER CODE END CAN_MspDeInit 1 */
@@ -149,7 +152,7 @@ void CAN_Filter_Init(void)
   if (HAL_CAN_ConfigFilter(&hcan, &sFilterConfig) != HAL_OK) {
     Error_Handler();
   }
-  if (HAL_CAN_ActivateNotification(&hcan, CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_TX_MAILBOX_EMPTY) != HAL_OK) {
+  if (HAL_CAN_ActivateNotification(&hcan, CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_TX_MAILBOX_EMPTY | CAN_IT_ERROR | CAN_IT_BUSOFF) != HAL_OK) {
     Error_Handler();
   }
 }
@@ -167,6 +170,26 @@ static can_tx_frame_t can_tx_fifo[CAN_TX_FIFO_STORAGE];
 static volatile uint8_t can_tx_head;
 static volatile uint8_t can_tx_tail;
 static volatile uint32_t can_tx_drop_count;
+static volatile bool suspended;
+
+bool can_suspended(void) { return suspended; }
+
+/* SCE割り込みで送信を止める。TSRの完了フラグには1を書かない。 */
+void can_abort_bus_off(void)
+{
+  suspended = true;
+  CAN->TSR = CAN_TSR_ABRQ0 | CAN_TSR_ABRQ1 | CAN_TSR_ABRQ2;
+  can_tx_tail = can_tx_head;
+}
+
+/* 割り込み禁止中に呼ぶ。復旧前から残った受信はRX割り込みで読み捨てる。 */
+bool can_resume_locked(void)
+{
+  if ((CAN->ESR & CAN_ESR_BOFF) || HAL_CAN_GetTxMailboxesFreeLevel(&hcan) != 3U ||
+      HAL_CAN_GetRxFifoFillLevel(&hcan, CAN_RX_FIFO0) != 0U) return false;
+  suspended = false;
+  return true;
+}
 
 static uint8_t can_tx_next(uint8_t index)
 {
@@ -177,6 +200,7 @@ static uint8_t can_tx_next(uint8_t index)
 /* Called with interrupts disabled. Fill every free hardware mailbox in FIFO order. */
 static void can_tx_drain_locked(void)
 {
+  if (suspended) return;
   while (can_tx_tail != can_tx_head && HAL_CAN_GetTxMailboxesFreeLevel(&hcan) != 0U) {
     uint32_t mailbox;
     const can_tx_frame_t * frame = &can_tx_fifo[can_tx_tail];
@@ -190,7 +214,7 @@ static bool can_tx_enqueue(uint32_t id, uint32_t dlc, const uint8_t data[8])
   const uint32_t primask = __get_PRIMASK();
   __disable_irq();
   const uint8_t next = can_tx_next(can_tx_head);
-  if (next == can_tx_tail) {
+  if (suspended || next == can_tx_tail) {
     can_tx_drop_count++;
     __set_PRIMASK(primask);
     return false;
