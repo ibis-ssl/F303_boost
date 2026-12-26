@@ -1,3 +1,5 @@
+> **開発先を [ibis-ssl/robots](https://github.com/ibis-ssl/robots) に移しました。** 変更・不具合報告・最新の資料の確認には移行先を使ってください。
+
 # F303_boost
 
 STM32F303CBT6を使用した、Orion向け昇圧・キッカー・電源監視基板のファームウェアです。
